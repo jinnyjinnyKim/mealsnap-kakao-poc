@@ -616,6 +616,74 @@ app.post('/api/kakao/christmas-movies', (req, res) => {
 	}
 });
 
+// ---------------------------------------------------------------------------
+// 콜백 시험: 1차 응답(useCallback)을 먼저 주고, callbackUrl 로 같은 응답을 1회 보낸다.
+// 목적: "콜백 응답에서도 outputs 3개 + quickReplies 가 되는지" 카카오에서 확인 (LG버디 MR2 REQ-02)
+//   CALLBACK_DELAY : 콜백을 보내기까지 대기(초). 기본 3  (TV AI Agent 처리 시간 흉내)
+//   OUTPUT_COUNT   : 콜백 응답의 말풍선 수. 기본 3. 4 이상이면 카카오가 거절하는지 확인용
+//   WITH_QUICK     : 'false' 이면 콜백 응답에서 quickReplies 를 뺀다 (기본 true)
+// ---------------------------------------------------------------------------
+const CALLBACK_DELAY = Number(process.env.CALLBACK_DELAY || 3);
+
+function buildCallbackResponse(req, outputCount, withQuick) {
+	const full = buildChristmasResponse(req);
+	const base = full.template.outputs;
+	const outputs = [];
+	for (let i = 0; i < outputCount; i++) {
+		// 3개를 넘는 말풍선은 번호가 붙은 simpleText 로 채운다 (개수 제한만 보려는 용도)
+		outputs.push(base[i] || { simpleText: { text: `추가 말풍선 ${i + 1}` } });
+	}
+	const template = { outputs };
+	if (withQuick) template.quickReplies = full.template.quickReplies;
+	return { version: '2.0', template };
+}
+
+async function sendCallback(callbackUrl, body, tag) {
+	await new Promise((r) => setTimeout(r, CALLBACK_DELAY * 1000));
+	try {
+		const resp = await fetch(callbackUrl, {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify(body),
+		});
+		const text = await resp.text();
+		// 카카오가 거절하면 status/본문에 이유가 담긴다. 이 로그가 이번 시험의 핵심 증거
+		console.log(`[${tag}] callback result: status=${resp.status} body=${text}`);
+	} catch (err) {
+		console.error(`[${tag}] callback failed:`, err);
+	}
+}
+
+app.post('/api/kakao/christmas-callback', (req, res) => {
+	const tag = 'christmas-callback';
+	try {
+		const ur = (req.body && req.body.userRequest) || {};
+		const callbackUrl = ur.callbackUrl;
+		const outputCount = Math.max(1, Number(process.env.OUTPUT_COUNT || 3));
+		const withQuick = process.env.WITH_QUICK !== 'false';
+		console.log(`[${tag}] utterance=${JSON.stringify(ur.utterance)} hasCallbackUrl=${!!callbackUrl} outputs=${outputCount} quick=${withQuick}`);
+
+		// 블록에 Callback 이 꺼져 있으면 callbackUrl 이 오지 않는다 → 바로 응답
+		if (!callbackUrl) {
+			console.log(`[${tag}] no callbackUrl: Callback option is OFF on the block, replying immediately`);
+			return res.json(buildCallbackResponse(req, outputCount, withQuick));
+		}
+
+		const body = buildCallbackResponse(req, outputCount, withQuick);
+		console.log(`[${tag}] callback body: ${JSON.stringify(body)}`);
+		sendCallback(callbackUrl, body, tag); // 응답과 별개로 백그라운드 전송
+
+		return res.json({
+			version: '2.0',
+			useCallback: true,
+			data: { text: 'LG버디 AI비서로 전송된 요청을 처리하고 있습니다.\n결과가 나오면 바로 알려드릴게요.' },
+		});
+	} catch (err) {
+		console.error(`[${tag}] error:`, err);
+		res.json(wrapFallback([{ simpleText: { text: '일시적인 오류가 발생했습니다. 잠시 후 다시 시도해 주세요.' } }]));
+	}
+});
+
 // 헬스 체크 (Render/카카오 확인용)
 app.get('/api/health', (_req, res) => {
 	res.json({ success: true, data: { status: 'ok', poc: true, timestamp: new Date().toISOString() } });
