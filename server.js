@@ -638,7 +638,50 @@ function buildCallbackResponse(req, outputCount, withQuick) {
 	return { version: '2.0', template };
 }
 
-async function sendCallback(callbackUrl, body, tag) {
+// ---- 요소 하나씩 시험하는 모드 (재배포 없이 GET /api/christmas-callback/mode?set=t 로 변경) ----
+//   t   : simpleText 1개만
+//   i   : simpleImage 1개만
+//   c   : carousel(basicCard) 1개만
+//   q   : simpleText 1개 + quickReplies 1개
+//   all : 말풍선 3개 + quickReplies (기존 동작)
+// 서버가 재시작(슬립 후 깨어남)되면 CALLBACK_MODE 환경 변수 값(기본 t)으로 돌아간다.
+const CALLBACK_MODES = ['t', 'i', 'c', 'q', 'all'];
+let callbackMode = CALLBACK_MODES.includes(process.env.CALLBACK_MODE) ? process.env.CALLBACK_MODE : 't';
+
+function buildByMode(req, mode) {
+	const full = buildChristmasResponse(req);
+	const base = `${req.get('x-forwarded-proto') || req.protocol || 'https'}://${req.get('x-forwarded-host') || req.get('host')}`;
+	switch (mode) {
+		case 't':
+			return { version: '2.0', template: { outputs: [{ simpleText: { text: '콜백 시험 1: 텍스트 말풍선 1개입니다.' } }] } };
+		case 'i':
+			return { version: '2.0', template: { outputs: [{ simpleImage: { imageUrl: `${base}/poster_gospel.png`, altText: '크리스마스 가스펠 포스터' } }] } };
+		case 'c':
+			return { version: '2.0', template: { outputs: [full.template.outputs[1]] } };
+		case 'q':
+			return {
+				version: '2.0',
+				template: {
+					outputs: [{ simpleText: { text: '콜백 시험 4: 텍스트 + 바로가기입니다.' } }],
+					quickReplies: [{ label: '확인', action: 'message', messageText: '확인' }],
+				},
+			};
+		default:
+			return null;
+	}
+}
+
+app.get('/api/christmas-callback/mode', (req, res) => {
+	const want = req.query.set;
+	if (want !== undefined) {
+		if (!CALLBACK_MODES.includes(want)) return res.status(400).json({ ok: false, allowed: CALLBACK_MODES });
+		callbackMode = want;
+		console.log(`[christmas-callback] mode changed -> ${callbackMode}`);
+	}
+	res.json({ ok: true, mode: callbackMode, allowed: CALLBACK_MODES });
+});
+
+async function sendCallback(callbackUrl, body, tag, receivedAt) {
 	await new Promise((r) => setTimeout(r, CALLBACK_DELAY * 1000));
 	try {
 		const resp = await fetch(callbackUrl, {
@@ -648,7 +691,7 @@ async function sendCallback(callbackUrl, body, tag) {
 		});
 		const text = await resp.text();
 		// 카카오가 거절하면 status/본문에 이유가 담긴다. 이 로그가 이번 시험의 핵심 증거
-		console.log(`[${tag}] callback result: status=${resp.status} body=${text}`);
+		console.log(`[${tag}] callback result: status=${resp.status} elapsedSinceRequest=${Date.now() - receivedAt}ms body=${text}`);
 	} catch (err) {
 		console.error(`[${tag}] callback failed:`, err);
 	}
@@ -669,9 +712,10 @@ app.post('/api/kakao/christmas-callback', (req, res) => {
 			return res.json(buildCallbackResponse(req, outputCount, withQuick));
 		}
 
-		const body = buildCallbackResponse(req, outputCount, withQuick);
-		console.log(`[${tag}] callback body: ${JSON.stringify(body)}`);
-		sendCallback(callbackUrl, body, tag); // 응답과 별개로 백그라운드 전송
+		const receivedAt = Date.now();
+		const body = callbackMode === 'all' ? buildCallbackResponse(req, outputCount, withQuick) : buildByMode(req, callbackMode);
+		console.log(`[${tag}] mode=${callbackMode} callback body: ${JSON.stringify(body)}`);
+		sendCallback(callbackUrl, body, tag, receivedAt); // 응답과 별개로 백그라운드 전송
 
 		return res.json({
 			version: '2.0',
