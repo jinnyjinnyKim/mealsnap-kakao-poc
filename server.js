@@ -736,8 +736,8 @@ app.post('/api/kakao/christmas-callback', (req, res) => {
 //   BATCH_SIZE       : 몇 개 쌓이면 보낼지. 기본 3
 //   CALLBACK_GAP_MIN : 콜백 사이 최소 간격(초). 기본 1
 //   CALLBACK_GAP_MAX : 콜백 사이 최대 간격(초). 기본 5
-// 주의: 카카오 callbackUrl 은 유효시간이 있고(1회 사용) 1번째 요청부터 마지막 요청이 올 때까지 기다려야 하므로
-//       요청들을 유효시간 안에 연달아 보내야 한다. 시간 지나 안 찬 큐는 POST /api/kakao/callback-batch/flush 로 비운다.
+// 주의: 카카오 callbackUrl 은 유효시간이 5분이고(1회 사용) 1번째 요청부터 마지막 요청이 올 때까지 기다려야 하므로
+//       요청들을 5분 안에 연달아 보내야 한다. 시간 지나 안 찬 큐는 POST /api/kakao/callback-batch/flush 로 비운다.
 // ---------------------------------------------------------------------------
 const BATCH_SIZE = Math.max(1, Number(process.env.BATCH_SIZE || 3));
 const CALLBACK_GAP_MIN = Number(process.env.CALLBACK_GAP_MIN || 1);
