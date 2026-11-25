@@ -728,6 +728,145 @@ app.post('/api/kakao/christmas-callback', (req, res) => {
 	}
 });
 
+// ---------------------------------------------------------------------------
+// 동시 콜백 시험: 요청이 BATCH_SIZE(기본 3)개 쌓이면 callbackUrl 을 "랜덤한 순서"로 호출한다.
+//   - 각 요청은 즉시 useCallback 응답을 받고, callbackUrl 은 큐에 쌓인다.
+//   - 큐가 가득 차면 순서를 섞어서 CALLBACK_GAP_MIN~MAX 초 간격으로 하나씩 콜백한다.
+//   - 콜백 말풍선과 서버 로그 모두에 "요청 순서(#n) → 도착 순서(m/N)" 를 찍는다.
+//   BATCH_SIZE       : 몇 개 쌓이면 보낼지. 기본 3
+//   CALLBACK_GAP_MIN : 콜백 사이 최소 간격(초). 기본 1
+//   CALLBACK_GAP_MAX : 콜백 사이 최대 간격(초). 기본 5
+// 주의: 카카오 callbackUrl 은 유효시간이 있고(1회 사용) 1번째 요청부터 마지막 요청이 올 때까지 기다려야 하므로
+//       요청들을 유효시간 안에 연달아 보내야 한다. 시간 지나 안 찬 큐는 POST /api/kakao/callback-batch/flush 로 비운다.
+// ---------------------------------------------------------------------------
+const BATCH_SIZE = Math.max(1, Number(process.env.BATCH_SIZE || 3));
+const CALLBACK_GAP_MIN = Number(process.env.CALLBACK_GAP_MIN || 1);
+const CALLBACK_GAP_MAX = Math.max(CALLBACK_GAP_MIN, Number(process.env.CALLBACK_GAP_MAX || 5));
+
+let batchSeq = 0; // 서버 기동 후 누적 요청 번호
+let batchRound = 0; // 몇 번째 묶음인지
+let batchQueue = []; // { seq, round, utterance, callbackUrl, receivedAt }
+const batchHistory = []; // 최근 묶음 결과 (조회용)
+
+function shuffle(arr) {
+	const a = arr.slice();
+	for (let i = a.length - 1; i > 0; i--) {
+		const j = Math.floor(Math.random() * (i + 1));
+		[a[i], a[j]] = [a[j], a[i]];
+	}
+	return a;
+}
+
+const hhmmss = (t) => new Date(t).toLocaleTimeString('ko-KR', { hour12: false, timeZone: 'Asia/Seoul' });
+
+async function flushBatch(items, reason) {
+	const round = ++batchRound;
+	const order = shuffle(items);
+	const total = order.length;
+	const summary = {
+		round,
+		reason,
+		requestOrder: items.map((x) => x.seq),
+		callbackOrder: order.map((x) => x.seq),
+		results: [],
+	};
+	batchHistory.push(summary);
+	if (batchHistory.length > 20) batchHistory.shift();
+	console.log(`[callback-batch] round=${round} (${reason}) 요청순서=${summary.requestOrder.join(',')} → 콜백순서=${summary.callbackOrder.join(',')}`);
+
+	for (let i = 0; i < order.length; i++) {
+		const it = order[i];
+		const gap = CALLBACK_GAP_MIN + Math.random() * (CALLBACK_GAP_MAX - CALLBACK_GAP_MIN);
+		await new Promise((r) => setTimeout(r, gap * 1000));
+
+		const arrival = i + 1;
+		const sentAt = Date.now();
+		const text =
+			`[콜백 ${arrival}/${total}번째 도착]\n` +
+			`요청 순서: #${it.seq} (묶음 ${round}-${items.indexOf(it) + 1})\n` +
+			`도착 순서: ${arrival}번째\n` +
+			`발화: "${it.utterance}"\n` +
+			`요청 ${hhmmss(it.receivedAt)} → 응답 ${hhmmss(sentAt)}`;
+		const body = { version: '2.0', template: { outputs: [{ simpleText: { text } }] } };
+
+		let status = null;
+		let respText = '';
+		try {
+			const resp = await fetch(it.callbackUrl, {
+				method: 'POST',
+				headers: { 'Content-Type': 'application/json' },
+				body: JSON.stringify(body),
+			});
+			status = resp.status;
+			respText = await resp.text();
+		} catch (err) {
+			status = 'ERR';
+			respText = String(err && err.message ? err.message : err);
+		}
+		// 콜백 응답 시점에 url 순서를 찍는다
+		console.log(
+			`[callback-batch] round=${round} 도착순서=${arrival}/${total} 요청순서=#${it.seq} callbackUrl=${it.callbackUrl} ` +
+				`status=${status} 요청후=${sentAt - it.receivedAt}ms body=${respText}`
+		);
+		summary.results.push({ arrival, seq: it.seq, utterance: it.utterance, sentAt: new Date(sentAt).toISOString(), status, body: respText });
+	}
+	console.log(`[callback-batch] round=${round} 완료`);
+}
+
+function tryFlush(reason) {
+	if (batchQueue.length === 0) return 0;
+	const items = batchQueue;
+	batchQueue = [];
+	flushBatch(items, reason).catch((err) => console.error('[callback-batch] flush error:', err));
+	return items.length;
+}
+
+app.post('/api/kakao/callback-batch', (req, res) => {
+	const tag = 'callback-batch';
+	try {
+		const ur = (req.body && req.body.userRequest) || {};
+		const callbackUrl = ur.callbackUrl;
+		const utterance = ur.utterance || '';
+
+		// 블록에서 Callback 이 꺼져 있으면 callbackUrl 이 없다 → 묶을 수 없으니 바로 응답
+		if (!callbackUrl) {
+			console.log(`[${tag}] no callbackUrl: 블록의 Callback 옵션이 꺼져 있음`);
+			return res.json({ version: '2.0', template: { outputs: [{ simpleText: { text: '콜백이 꺼져 있습니다. 블록에서 "콜백 설정"을 켜주세요.' } }] } });
+		}
+
+		const seq = ++batchSeq;
+		batchQueue.push({ seq, utterance, callbackUrl, receivedAt: Date.now() });
+		console.log(`[${tag}] 요청 #${seq} 수신 utterance=${JSON.stringify(utterance)} 대기 ${batchQueue.length}/${BATCH_SIZE} callbackUrl=${callbackUrl}`);
+
+		res.json({
+			version: '2.0',
+			useCallback: true,
+			data: { text: `요청 #${seq} 접수 (${batchQueue.length}/${BATCH_SIZE})\n${BATCH_SIZE}개가 모이면 랜덤 순서로 답변드려요.` },
+		});
+
+		if (batchQueue.length >= BATCH_SIZE) tryFlush('full');
+	} catch (err) {
+		console.error(`[${tag}] error:`, err);
+		res.json(wrapFallback([{ simpleText: { text: '일시적인 오류가 발생했습니다. 잠시 후 다시 시도해 주세요.' } }]));
+	}
+});
+
+// 큐 상태 + 최근 묶음 결과 조회
+app.get('/api/kakao/callback-batch', (_req, res) => {
+	res.json({
+		ok: true,
+		batchSize: BATCH_SIZE,
+		waiting: batchQueue.map((x) => ({ seq: x.seq, utterance: x.utterance, waitedMs: Date.now() - x.receivedAt })),
+		history: batchHistory,
+	});
+});
+
+// 덜 찬 큐를 강제로 비운다 (쌓인 만큼만 랜덤 순서로 콜백)
+app.post('/api/kakao/callback-batch/flush', (_req, res) => {
+	const n = tryFlush('manual');
+	res.json({ ok: true, flushed: n });
+});
+
 // 헬스 체크 (Render/카카오 확인용)
 app.get('/api/health', (_req, res) => {
 	res.json({ success: true, data: { status: 'ok', poc: true, timestamp: new Date().toISOString() } });
