@@ -927,9 +927,13 @@ app.post('/api/kakao/qr-result', (req, res) => {
 		const extra = action.clientExtra || {};
 		console.log('[qr-result] utterance=%j clientExtra=%j', utterance, extra);
 		console.log('[qr-result] request body:', JSON.stringify(req.body));
-		const text = action.clientExtra
+		const hasExtra = action.clientExtra && Object.keys(action.clientExtra).length > 0;
+		const head = hasExtra
 			? `이전 요청: ${extra.prevUtterance || '(없음)'}\n선택: ${utterance}\n시간: ${extra.time || '(없음)'}\n(extra 를 clientExtra 로 받았어요)`
-			: `clientExtra 가 오지 않았어요. 선택: ${utterance}`;
+			: `clientExtra 가 ${action.clientExtra ? '비어 있어요' : '오지 않았어요'}. 선택: ${JSON.stringify(utterance)}`;
+		// 원인 파악용: 받은 action / userRequest 요약을 응답에 그대로 보여 준다 (simpleText 1000자 제한)
+		const raw = JSON.stringify({ utterance, action, params: req.body && req.body.userRequest && req.body.userRequest.params });
+		const text = `${head}\n\n[받은 요청]\n${raw}`.slice(0, 990);
 		res.json({ version: '2.0', template: { outputs: [{ simpleText: { text } }] } });
 	} catch (err) {
 		console.error('[qr-result] error:', err);
