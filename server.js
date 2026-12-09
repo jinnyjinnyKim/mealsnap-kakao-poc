@@ -867,6 +867,76 @@ app.post('/api/kakao/callback-batch/flush', (_req, res) => {
 	res.json({ ok: true, flushed: n });
 });
 
+// ---------------------------------------------------------------------------
+// quickReplies 시험 (LG버디 MR2 기획 페이지 2-2 예제 확인용)
+//   POST /api/kakao/qr-test   : 발화 "QR1"=발화형, "QR2"=블록 호출형(extra), "QR3"=되묻기. 그 외 발화는 안내 + QR1~3 바로가기
+//   POST /api/kakao/qr-result : 블록 호출형 바로가기가 호출하는 스킬. action.clientExtra 를 그대로 보여준다.
+//   QR_BLOCK_ID : 오픈빌더에서 만든 "QR 결과" 블록의 blockId (블록 호출형에 필요)
+//   로컬 확인: curl -X POST localhost:4000/api/kakao/qr-test -H 'Content-Type: application/json' -d '{"userRequest":{"utterance":"QR3"}}'
+// ---------------------------------------------------------------------------
+const QR_BLOCK_ID = process.env.QR_BLOCK_ID || 'BLOCK_ID';
+
+function qrResponse(text, quickReplies) {
+	return { version: '2.0', template: { outputs: [{ simpleText: { text } }], quickReplies } };
+}
+
+function qrTimeChips(items) {
+	return items.map(([label, time]) => ({
+		action: 'block',
+		label,
+		messageText: label,
+		blockId: QR_BLOCK_ID,
+		extra: { prevUtterance: '조명 켜줘', time },
+	}));
+}
+
+app.post('/api/kakao/qr-test', (req, res) => {
+	try {
+		const utterance = String((req.body && req.body.userRequest && req.body.userRequest.utterance) || req.query.type || '').trim().toUpperCase();
+		console.log(`[qr-test] utterance=${JSON.stringify(utterance)} blockId=${QR_BLOCK_ID}`);
+		if (QR_BLOCK_ID === 'BLOCK_ID') console.warn('[qr-test] QR_BLOCK_ID 가 설정되지 않았다. 블록 호출형(QR2, QR3)은 오픈빌더에서 거절된다.');
+		let body;
+		if (utterance === 'QR1' || utterance === '1') {
+			body = qrResponse('처리했어요. 이어서 도와드릴까요?', [
+				{ action: 'message', label: '다시 해줘', messageText: '다시 해줘' },
+				{ action: 'message', label: 'TV에서 보기', messageText: 'TV에서 보기' },
+			]);
+		} else if (utterance === 'QR2' || utterance === '2') {
+			body = qrResponse('처리했어요. 이어서 도와드릴까요?', qrTimeChips([['오후 8시', '20:00']]));
+		} else if (utterance === 'QR3' || utterance === '3') {
+			body = qrResponse('몇 시에 켜드릴까요?', qrTimeChips([['오후 6시', '18:00'], ['오후 8시', '20:00'], ['오후 10시', '22:00']]));
+		} else {
+			body = qrResponse('quickReplies 시험입니다. 아래에서 선택해 주세요.', [
+				{ action: 'message', label: 'QR1 발화형', messageText: 'QR1' },
+				{ action: 'message', label: 'QR2 블록호출형', messageText: 'QR2' },
+				{ action: 'message', label: 'QR3 되묻기', messageText: 'QR3' },
+			]);
+		}
+		console.log('[qr-test] response body:', JSON.stringify(body));
+		res.json(body);
+	} catch (err) {
+		console.error('[qr-test] error:', err);
+		res.json(wrapFallback([{ simpleText: { text: '일시적인 오류가 발생했습니다.' } }]));
+	}
+});
+
+app.post('/api/kakao/qr-result', (req, res) => {
+	try {
+		const action = (req.body && req.body.action) || {};
+		const utterance = req.body && req.body.userRequest && req.body.userRequest.utterance;
+		const extra = action.clientExtra || {};
+		console.log('[qr-result] utterance=%j clientExtra=%j', utterance, extra);
+		console.log('[qr-result] request body:', JSON.stringify(req.body));
+		const text = action.clientExtra
+			? `이전 요청: ${extra.prevUtterance || '(없음)'}\n선택: ${utterance}\n시간: ${extra.time || '(없음)'}\n(extra 를 clientExtra 로 받았어요)`
+			: `clientExtra 가 오지 않았어요. 선택: ${utterance}`;
+		res.json({ version: '2.0', template: { outputs: [{ simpleText: { text } }] } });
+	} catch (err) {
+		console.error('[qr-result] error:', err);
+		res.json(wrapFallback([{ simpleText: { text: '일시적인 오류가 발생했습니다.' } }]));
+	}
+});
+
 // 헬스 체크 (Render/카카오 확인용)
 app.get('/api/health', (_req, res) => {
 	res.json({ success: true, data: { status: 'ok', poc: true, timestamp: new Date().toISOString() } });
